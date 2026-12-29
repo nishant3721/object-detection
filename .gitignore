@@ -1,0 +1,27 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Downloaded model weights
+*.pt
+*.onnx
+*.engine
+
+# Generated alert artifacts & logs
+alerts/
+
+# Temporary uploaded videos & caches
+data/uploads/
+.DS_Store

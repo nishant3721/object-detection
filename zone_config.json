@@ -1,0 +1,13 @@
+{
+  "zone_name": "Restricted Work Zone",
+  "ZONE_FRACTIONS": [
+    [0.36, 0.58],
+    [0.80, 0.54],
+    [0.91, 0.78],
+    [0.27, 0.83]
+  ],
+  "confidence_threshold": 0.35,
+  "cooldown_sec": 10.0,
+  "dwell_seconds": 2.5,
+  "default_mode": "intrusion"
+}

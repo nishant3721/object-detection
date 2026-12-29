@@ -1,0 +1,19 @@
+# Cloud-ready requirements (Streamlit Community Cloud & headless Linux).
+# On Linux, pins CPU-only PyTorch wheels to avoid multi-GB CUDA downloads.
+# For local GUI zone_picker.py usage, install requirements-local.txt instead.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch==2.16.0+cpu; sys_platform == "linux"
+torchvision==0.29.2+cpu; sys_platform == "linux"
+torch>=2.2.0; sys_platform != "linux"
+torchvision>=0.17.0; sys_platform != "linux"
+
+opencv-python-headless>=4.9.0
+ultralytics>=8.2.0
+numpy>=1.26.0
+streamlit>=1.38.0
+pandas>=2.2.0
+plotly>=5.22.0
+requests>=2.31.0
+python-dotenv>=1.0.1
+lap>=0.5.12
