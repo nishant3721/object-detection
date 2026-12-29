@@ -17,6 +17,8 @@ from config import (
     ANOMALY_MODE_LOITERING,
     DEFAULT_CONF_THRESHOLD,
     DEFAULT_DWELL_SECONDS,
+    DEFAULT_INFERENCE_SIZE,
+    DEFAULT_JPEG_QUALITY,
     DEFAULT_MODEL_PATH,
     PERSON_CLASS_ID,
     scale_polygon,
@@ -71,6 +73,25 @@ def load_yolo_model(model_path: str = DEFAULT_MODEL_PATH) -> YOLO:
     return YOLO(model_path)
 
 
+def resize_for_processing(frame: np.ndarray, max_width: int) -> np.ndarray:
+    """Downscale wide frames proportionally to speed up CPU inference and streaming."""
+    if max_width <= 0:
+        return frame
+    h, w = frame.shape[:2]
+    if w <= max_width:
+        return frame
+    new_h = max(1, int(round(h * (max_width / w))))
+    return cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_LINEAR)
+
+
+def encode_jpeg_bytes(frame: np.ndarray, quality: int = DEFAULT_JPEG_QUALITY) -> bytes:
+    """Encode a BGR frame to compact JPEG bytes (much faster/smaller than PNG in Streamlit)."""
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        raise RuntimeError("Failed to JPEG-encode frame.")
+    return buf.tobytes()
+
+
 def draw_zone_overlay(
     frame: np.ndarray,
     polygon: np.ndarray,
@@ -78,15 +99,23 @@ def draw_zone_overlay(
     is_alert: bool = False,
     fill_alpha: float | None = None,
 ) -> np.ndarray:
-    """Draw a translucent zone polygon with border, vertices, and label pill."""
+    """Draw a translucent zone polygon with border, vertices, and label pill using ROI blending."""
     h, w = frame.shape[:2]
     scale = max(0.45, min(1.05, w / 960.0))
     color = COLOR_RED if is_alert else COLOR_GREEN
     alpha = fill_alpha if fill_alpha is not None else (0.28 if is_alert else 0.18)
 
-    overlay = frame.copy()
-    cv2.fillPoly(overlay, [polygon], color)
-    cv2.addWeighted(overlay, alpha, frame, 1.0 - alpha, 0, frame)
+    # Blend only within the polygon's tight bounding ROI to avoid full-frame copies
+    px1 = max(0, int(np.min(polygon[:, 0])))
+    py1 = max(0, int(np.min(polygon[:, 1])))
+    px2 = min(w, int(np.max(polygon[:, 0])) + 1)
+    py2 = min(h, int(np.max(polygon[:, 1])) + 1)
+    if px2 > px1 and py2 > py1:
+        roi = frame[py1:py2, px1:px2]
+        roi_overlay = roi.copy()
+        shifted_poly = polygon - np.array([px1, py1], dtype=np.int32)
+        cv2.fillPoly(roi_overlay, [shifted_poly], color)
+        cv2.addWeighted(roi_overlay, alpha, roi, 1.0 - alpha, 0, roi)
 
     thickness = max(2, int(round(2.5 * scale)))
     cv2.polylines(frame, [polygon], isClosed=True, color=color, thickness=thickness, lineType=cv2.LINE_AA)
@@ -116,11 +145,13 @@ def draw_zone_overlay(
     x1 = max(6, min(w - box_w - 6, anchor_x))
     y2 = max(min_top + box_h, min(h - 6, anchor_y))
     y1 = y2 - box_h
+    x2 = min(w, x1 + box_w)
 
-    pill_overlay = frame.copy()
-    cv2.rectangle(pill_overlay, (x1, y1), (x1 + box_w, y2), COLOR_BG_DARK, -1)
-    cv2.addWeighted(pill_overlay, 0.80, frame, 0.20, 0, frame)
-    cv2.rectangle(frame, (x1, y1), (x1 + box_w, y2), color, 1, cv2.LINE_AA)
+    if x2 > x1 and y2 > y1:
+        pill_roi = frame[y1:y2, x1:x2]
+        pill_bg = np.full_like(pill_roi, COLOR_BG_DARK, dtype=np.uint8)
+        cv2.addWeighted(pill_bg, 0.80, pill_roi, 0.20, 0, pill_roi)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
     cv2.putText(
         frame,
         label_text,
@@ -147,18 +178,18 @@ def draw_zone_preview(
 
     scale = max(0.45, min(1.0, w / 960.0))
     bar_h = max(34, int(h * 0.06))
-    bar_overlay = canvas.copy()
-    cv2.rectangle(bar_overlay, (0, 0), (w, bar_h), COLOR_BG_DARK, -1)
-    cv2.addWeighted(bar_overlay, 0.82, canvas, 0.18, 0, canvas)
+    bar_roi = canvas[0:bar_h, 0:w]
+    bar_bg = np.full_like(bar_roi, COLOR_BG_DARK, dtype=np.uint8)
+    cv2.addWeighted(bar_bg, 0.82, bar_roi, 0.18, 0, bar_roi)
     cv2.line(canvas, (0, bar_h), (w, bar_h), (51, 65, 85), 1)
     cv2.putText(
         canvas,
         f"ZONE PREVIEW  |  {w}x{h}  |  {len(zone_fractions)} vertices",
         (14, int(bar_h * 0.65)),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.50 * scale,
+        0.52 * scale,
         COLOR_TEXT_MUTED,
-        max(1, int(round(1.3 * scale))),
+        max(1, int(round(1.4 * scale))),
         cv2.LINE_AA,
     )
     return canvas
@@ -177,9 +208,9 @@ def _draw_status_bar(
     scale = max(0.45, min(1.05, w / 960.0))
     bar_h = max(38, int(h * 0.068))
 
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (0, 0), (w, bar_h), COLOR_BG_DARK, -1)
-    cv2.addWeighted(overlay, 0.86, frame, 0.14, 0, frame)
+    bar_roi = frame[0:bar_h, 0:w]
+    bar_bg = np.full_like(bar_roi, COLOR_BG_DARK, dtype=np.uint8)
+    cv2.addWeighted(bar_bg, 0.86, bar_roi, 0.14, 0, bar_roi)
 
     accent = COLOR_RED if is_alert else COLOR_GREEN
     cv2.line(frame, (0, bar_h), (w, bar_h), accent, 2)
@@ -368,12 +399,14 @@ class ZoneDetector:
         frame: np.ndarray,
         mode: str,
         conf_threshold: float,
+        imgsz: int = DEFAULT_INFERENCE_SIZE,
     ) -> Any:
         if mode == ANOMALY_MODE_LOITERING:
             return self.model.track(
                 source=frame,
                 classes=[PERSON_CLASS_ID],
                 conf=conf_threshold,
+                imgsz=imgsz,
                 persist=True,
                 tracker="bytetrack.yaml",
                 verbose=False,
@@ -382,6 +415,7 @@ class ZoneDetector:
             source=frame,
             classes=[PERSON_CLASS_ID],
             conf=conf_threshold,
+            imgsz=imgsz,
             verbose=False,
         )
 
@@ -394,6 +428,7 @@ class ZoneDetector:
         conf_threshold: float = DEFAULT_CONF_THRESHOLD,
         dwell_seconds: float = DEFAULT_DWELL_SECONDS,
         timestamp_sec: float | None = None,
+        imgsz: int = DEFAULT_INFERENCE_SIZE,
     ) -> DetectionResult:
         """Analyze one BGR frame, evaluate zone anomalies, and return annotated output.
 
@@ -420,7 +455,7 @@ class ZoneDetector:
             self._last_seen_in_zone.clear()
         self._last_timestamp = current_time
 
-        results = self._run_inference(frame, mode=mode, conf_threshold=conf_threshold)
+        results = self._run_inference(frame, mode=mode, conf_threshold=conf_threshold, imgsz=imgsz)
         detections: list[PersonDetection] = []
         active_zone_ids: set[int] = set()
 

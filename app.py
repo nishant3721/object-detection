@@ -29,7 +29,10 @@ from config import (
     ANOMALY_MODE_INTRUSION,
     ANOMALY_MODE_LOITERING,
     BASE_DIR,
+    DEFAULT_DISPLAY_WIDTH,
     DEFAULT_FRAME_STRIDE,
+    DEFAULT_INFERENCE_SIZE,
+    DEFAULT_JPEG_QUALITY,
     DEFAULT_MODEL_PATH,
     DEFAULT_VIDEO_PATH,
     UPLOADS_DIR,
@@ -40,7 +43,13 @@ from config import (
     save_zone_config,
     validate_zone_fractions,
 )
-from detector import ZoneDetector, draw_zone_preview, load_yolo_model
+from detector import (
+    ZoneDetector,
+    draw_zone_preview,
+    encode_jpeg_bytes,
+    load_yolo_model,
+    resize_for_processing,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -300,6 +309,7 @@ def _init_session_state() -> None:
         "running": False,
         "loop_video": True,
         "frame_stride": DEFAULT_FRAME_STRIDE,
+        "inference_size": DEFAULT_INFERENCE_SIZE,
         "source_type": SOURCE_SAMPLE,
         "uploaded_video_path": None,
         "uploaded_file_hash": None,
@@ -318,7 +328,7 @@ def _init_session_state() -> None:
         "last_source_res": "—",
         "last_error": None,
         "last_info": None,
-        "last_annotated_bgr": None,
+        "last_annotated_jpg": None,
         "latest_alert_record": None,
         "chart_version": 0,
         "zone_editor_version": 0,
@@ -648,6 +658,7 @@ def _run_stream_loop(
     cooldown_sec = float(st.session_state.cooldown_sec)
     dwell_seconds = float(st.session_state.dwell_seconds)
     frame_stride = max(1, int(st.session_state.frame_stride))
+    imgsz = int(st.session_state.inference_size)
     loop_video = bool(st.session_state.loop_video)
 
     alert_mgr.cooldown_sec = cooldown_sec
@@ -661,23 +672,36 @@ def _run_stream_loop(
         st.rerun()
         return
 
+    if is_live:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
     src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     if src_fps <= 1.0 or src_fps > 120.0:
         src_fps = 25.0
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    proc_w = min(width, DEFAULT_DISPLAY_WIDTH) if width else DEFAULT_DISPLAY_WIDTH
+    proc_h = int(round(height * (proc_w / width))) if width and height else 0
     st.session_state.last_source_res = f"{width}x{height}" if width and height else "—"
+    if proc_h:
+        res_display = f"{width}x{height} → {proc_w}x{proc_h}" if width > proc_w else f"{width}x{height}"
+    else:
+        res_display = st.session_state.last_source_res
     st.session_state.last_error = None
     st.session_state.last_info = None
 
     frame_idx = 0
     consecutive_failures = 0
     max_failures = 20
+    last_alert_state = st.session_state.is_alert
+    last_kpi_state: tuple[int, int, int, int] | None = None
+    last_strip_update = 0.0
 
     try:
         while st.session_state.running:
-            ok, frame = cap.read()
-            if not ok or frame is None:
+            # Fast-skip intermediate frames with cap.grab() (avoids full H.264 decode)
+            grabbed = cap.grab()
+            if not grabbed:
                 if not is_live:
                     if loop_video and frame_idx > 0:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -695,27 +719,39 @@ def _run_stream_loop(
                         f"Lost stream after {max_failures} unreadable frames from {source_label}."
                     )
                     break
-                time.sleep(0.05)
+                time.sleep(0.03)
                 continue
 
-            consecutive_failures = 0
             frame_idx += 1
-
-            # Skip intermediate frames for smoother laptop-CPU throughput
             if (frame_idx - 1) % frame_stride != 0:
                 continue
 
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
+                consecutive_failures += 1
+                if consecutive_failures >= max_failures:
+                    st.session_state.running = False
+                    st.session_state.last_error = (
+                        f"Lost stream after {max_failures} unreadable frames from {source_label}."
+                    )
+                    break
+                continue
+
+            consecutive_failures = 0
+            # Resize once to compact display resolution (normalized polygon scales automatically)
+            proc_frame = resize_for_processing(frame, DEFAULT_DISPLAY_WIDTH)
             logical_ts = None if is_live else (frame_idx / src_fps)
 
             try:
                 result = detector.process_frame(
-                    frame=frame,
+                    frame=proc_frame,
                     zone_fractions=zone_fractions,
                     zone_name=zone_name,
                     mode=mode,
                     conf_threshold=conf_threshold,
                     dwell_seconds=dwell_seconds,
                     timestamp_sec=logical_ts,
+                    imgsz=imgsz,
                 )
             except Exception as exc:
                 logger.exception("Frame processing error on frame %d", frame_idx)
@@ -735,23 +771,34 @@ def _run_stream_loop(
                     cooldown_sec=cooldown_sec,
                 )
 
+            jpg_bytes = encode_jpeg_bytes(result.annotated_frame, quality=DEFAULT_JPEG_QUALITY)
+
             st.session_state.is_alert = result.is_alert
             st.session_state.people_detected = result.people_detected
             st.session_state.people_in_zone = result.people_in_zone
             st.session_state.last_fps = result.fps
             st.session_state.last_frame_idx = frame_idx
-            st.session_state.last_annotated_bgr = result.annotated_frame
+            st.session_state.last_annotated_jpg = jpg_bytes
 
-            frame_ph.image(result.annotated_frame, channels="BGR", width="stretch")
-            _render_header(header_ph, source_label, mode, result.is_alert)
-            _render_stream_strip(
-                stream_strip_ph,
-                state_text="LIVE",
-                frame_idx=frame_idx,
-                fps=result.fps,
-                res_text=st.session_state.last_source_res,
-                suppressed=alert_mgr.suppressed_count,
-            )
+            # Push compact JPEG bytes (~35–55 KB instead of ~1.6 MB PNG) over WebSocket
+            frame_ph.image(jpg_bytes, width="stretch")
+
+            # Only push header/KPI/strip HTML over WebSocket when state actually changes
+            if result.is_alert != last_alert_state:
+                last_alert_state = result.is_alert
+                _render_header(header_ph, source_label, mode, result.is_alert)
+
+            now_mono = time.monotonic()
+            if emitted or (now_mono - last_strip_update) >= 0.4:
+                last_strip_update = now_mono
+                _render_stream_strip(
+                    stream_strip_ph,
+                    state_text="LIVE",
+                    frame_idx=frame_idx,
+                    fps=result.fps,
+                    res_text=res_display,
+                    suppressed=alert_mgr.suppressed_count,
+                )
 
             if emitted:
                 total_alerts += len(emitted)
@@ -767,16 +814,19 @@ def _run_stream_loop(
                     key=f"alerts_chart_live_{st.session_state.chart_version}",
                 )
 
-            _render_kpis(
-                kpi_ph,
-                total_alerts=total_alerts,
-                session_alerts=alert_mgr.session_alert_count,
-                people_in_zone=result.people_in_zone,
-                people_detected=result.people_detected,
-            )
+            kpi_state = (total_alerts, alert_mgr.session_alert_count, result.people_in_zone, result.people_detected)
+            if kpi_state != last_kpi_state:
+                last_kpi_state = kpi_state
+                _render_kpis(
+                    kpi_ph,
+                    total_alerts=total_alerts,
+                    session_alerts=alert_mgr.session_alert_count,
+                    people_in_zone=result.people_in_zone,
+                    people_detected=result.people_detected,
+                )
 
-            # Yield briefly so Streamlit handles UI button clicks responsively
-            time.sleep(0.005)
+            # Tiny cooperative yield so Streamlit handles Stop button clicks cleanly
+            time.sleep(0.001)
     finally:
         cap.release()
 
@@ -920,7 +970,7 @@ def _render_settings_tab() -> None:
             st.session_state.source_type = new_source_type
             st.session_state.running = False
             st.session_state.detector.reset_tracking()
-            st.session_state.last_annotated_bgr = None
+            st.session_state.last_annotated_jpg = None
 
         if new_source_type == SOURCE_UPLOAD:
             uploaded = st.file_uploader(
@@ -934,7 +984,7 @@ def _render_settings_tab() -> None:
                     st.session_state.uploaded_video_path = str(saved_path)
                     st.session_state.running = False
                     st.session_state.detector.reset_tracking()
-                    st.session_state.last_annotated_bgr = None
+                    st.session_state.last_annotated_jpg = None
                 st.success(f"Loaded `{saved_path.name}`")
             elif st.session_state.uploaded_video_path:
                 st.caption(f"Current uploaded file: `{Path(st.session_state.uploaded_video_path).name}`")
@@ -1040,7 +1090,7 @@ def _render_settings_tab() -> None:
                     save_zone_config(payload, ZONE_CONFIG_PATH)
                     st.session_state.zone_name = payload["zone_name"]
                     st.session_state.zone_fractions = candidate_fractions
-                    st.session_state.last_annotated_bgr = None
+                    st.session_state.last_annotated_jpg = None
                     st.success(f"Saved settings and {len(candidate_fractions)}-point polygon to `zone_config.json`.")
                     st.rerun()
         with b2:
@@ -1053,7 +1103,7 @@ def _render_settings_tab() -> None:
                 st.session_state.dwell_seconds = float(reloaded["dwell_seconds"])
                 st.session_state.anomaly_mode = reloaded["default_mode"]
                 st.session_state.zone_editor_version += 1
-                st.session_state.last_annotated_bgr = None
+                st.session_state.last_annotated_jpg = None
                 st.rerun()
 
         st.caption("Tip: Prefer clicking points directly on the frame? Run `python zone_picker.py` locally.")
@@ -1071,8 +1121,9 @@ def _render_settings_tab() -> None:
         else:
             frame0, read_err = _read_first_frame(source, is_live)
             if frame0 is not None:
-                preview_img = draw_zone_preview(frame0, preview_fractions, preview_name)
-                st.image(preview_img, channels="BGR", width="stretch")
+                preview_src = resize_for_processing(frame0, DEFAULT_DISPLAY_WIDTH)
+                preview_img = draw_zone_preview(preview_src, preview_fractions, preview_name)
+                st.image(encode_jpeg_bytes(preview_img, quality=DEFAULT_JPEG_QUALITY), width="stretch")
                 h, w = frame0.shape[:2]
                 st.caption(f"Frame 0 resolution: `{w}×{h}` · Polygon scales automatically to any camera resolution.")
             else:
@@ -1146,7 +1197,7 @@ def main() -> None:
                 st.session_state.last_frame_idx = 0
                 st.session_state.last_error = None
                 st.session_state.last_info = "Session counters and tracker reset."
-                st.session_state.last_annotated_bgr = None
+                st.session_state.last_annotated_jpg = None
                 st.session_state.detector.reset_tracking()
                 st.session_state.alert_manager.reset_cooldowns()
                 st.rerun()
@@ -1157,13 +1208,25 @@ def main() -> None:
                 help="Continuously replay local video clips for demos.",
             )
 
-        st.session_state.frame_stride = st.slider(
-            "Frame Stride (process every Nth frame for smooth CPU playback)",
-            min_value=1,
-            max_value=8,
-            value=int(st.session_state.frame_stride),
-            help="Higher values skip more frames between YOLO inferences.",
-        )
+        perf1, perf2 = st.columns([1.45, 1.0], vertical_alignment="center")
+        with perf1:
+            st.session_state.frame_stride = st.slider(
+                "Frame Stride (skip frames for smooth CPU playback)",
+                min_value=1,
+                max_value=15,
+                value=int(st.session_state.frame_stride),
+                help="Higher values skip more frames between YOLO inferences (6 is smooth on 60 FPS video).",
+            )
+        with perf2:
+            imgsz_opts = [320, 416, 640]
+            cur_imgsz_idx = imgsz_opts.index(int(st.session_state.inference_size)) if int(st.session_state.inference_size) in imgsz_opts else 1
+            st.session_state.inference_size = st.selectbox(
+                "Inference Size",
+                options=imgsz_opts,
+                index=cur_imgsz_idx,
+                format_func=lambda s: {320: "320 px (Fastest)", 416: "416 px (Balanced)", 640: "640 px (Sharpest)"}[s],
+                help="Lower resolution speeds up CPU detection significantly on cloud hosting.",
+            )
 
         stream_strip_ph = st.empty()
 
@@ -1174,16 +1237,17 @@ def main() -> None:
 
     # Populate idle state placeholders before launching active loop
     if not st.session_state.running:
-        if st.session_state.last_annotated_bgr is not None:
-            frame_ph.image(st.session_state.last_annotated_bgr, channels="BGR", width="stretch")
+        if st.session_state.last_annotated_jpg is not None:
+            frame_ph.image(st.session_state.last_annotated_jpg, width="stretch")
         elif source_err:
             frame_ph.warning(source_err)
         else:
             frame0, read_err = _read_first_frame(source, is_live)
             if frame0 is not None:
-                preview = draw_zone_preview(frame0, st.session_state.zone_fractions, st.session_state.zone_name)
+                preview_src = resize_for_processing(frame0, DEFAULT_DISPLAY_WIDTH)
+                preview = draw_zone_preview(preview_src, st.session_state.zone_fractions, st.session_state.zone_name)
                 st.session_state.last_source_res = f"{frame0.shape[1]}x{frame0.shape[0]}"
-                frame_ph.image(preview, channels="BGR", width="stretch")
+                frame_ph.image(encode_jpeg_bytes(preview, quality=DEFAULT_JPEG_QUALITY), width="stretch")
             else:
                 frame_ph.info(read_err or "Click Start to begin monitoring.")
 
