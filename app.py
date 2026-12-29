@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import logging
@@ -600,6 +601,21 @@ def _build_alerts_chart(df: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def _render_frame_inline(placeholder: st.delta_generator.DeltaGenerator, jpg_bytes: bytes) -> None:
+    """Render JPEG bytes inline via a base64 data URI over WebSocket.
+
+    Avoids Streamlit's /~/+/media/*.jpg external HTTP fetches, which get canceled
+    (net::ERR_ABORTED) during rapid live streaming on cloud proxies.
+    """
+    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+    placeholder.markdown(
+        f'<img src="data:image/jpeg;base64,{b64}" '
+        'style="width:100%;height:auto;border-radius:10px;display:block;'
+        'border:1px solid #1e293b;background:#090d16;" alt="CCTV Live Feed" />',
+        unsafe_allow_html=True,
+    )
+
+
 def _render_stream_strip(
     placeholder: st.delta_generator.DeltaGenerator,
     state_text: str,
@@ -696,6 +712,9 @@ def _run_stream_loop(
     last_alert_state = st.session_state.is_alert
     last_kpi_state: tuple[int, int, int, int] | None = None
     last_strip_update = 0.0
+    last_push_time = 0.0
+    # Pace playback to ~1x real time (capped at 12 FPS) so WebSocket stays silky smooth
+    target_interval = (1.0 / 12.0) if is_live else max(1.0 / 12.0, min(0.25, frame_stride / src_fps))
 
     try:
         while st.session_state.running:
@@ -780,8 +799,8 @@ def _run_stream_loop(
             st.session_state.last_frame_idx = frame_idx
             st.session_state.last_annotated_jpg = jpg_bytes
 
-            # Push compact JPEG bytes (~35–55 KB instead of ~1.6 MB PNG) over WebSocket
-            frame_ph.image(jpg_bytes, width="stretch")
+            # Deliver JPEG inline over WebSocket (zero /~/+/media/ HTTP roundtrips or aborts)
+            _render_frame_inline(frame_ph, jpg_bytes)
 
             # Only push header/KPI/strip HTML over WebSocket when state actually changes
             if result.is_alert != last_alert_state:
@@ -825,8 +844,15 @@ def _run_stream_loop(
                     people_detected=result.people_detected,
                 )
 
-            # Tiny cooperative yield so Streamlit handles Stop button clicks cleanly
-            time.sleep(0.001)
+            # Pace total frame-to-frame interval to ~1x real time (max 12 FPS)
+            now_after = time.monotonic()
+            if last_push_time > 0.0:
+                since_prev = now_after - last_push_time
+                if since_prev < target_interval:
+                    time.sleep(target_interval - since_prev)
+                else:
+                    time.sleep(0.002)
+            last_push_time = time.monotonic()
     finally:
         cap.release()
 
@@ -1238,7 +1264,7 @@ def main() -> None:
     # Populate idle state placeholders before launching active loop
     if not st.session_state.running:
         if st.session_state.last_annotated_jpg is not None:
-            frame_ph.image(st.session_state.last_annotated_jpg, width="stretch")
+            _render_frame_inline(frame_ph, st.session_state.last_annotated_jpg)
         elif source_err:
             frame_ph.warning(source_err)
         else:
@@ -1247,7 +1273,7 @@ def main() -> None:
                 preview_src = resize_for_processing(frame0, DEFAULT_DISPLAY_WIDTH)
                 preview = draw_zone_preview(preview_src, st.session_state.zone_fractions, st.session_state.zone_name)
                 st.session_state.last_source_res = f"{frame0.shape[1]}x{frame0.shape[0]}"
-                frame_ph.image(encode_jpeg_bytes(preview, quality=DEFAULT_JPEG_QUALITY), width="stretch")
+                _render_frame_inline(frame_ph, encode_jpeg_bytes(preview, quality=DEFAULT_JPEG_QUALITY))
             else:
                 frame_ph.info(read_err or "Click Start to begin monitoring.")
 
